@@ -381,8 +381,16 @@ const toast=m=>{const t=$("#toast");t.textContent=m;t.hidden=false;clearTimeout(
 /* ---------- storage: Supabase (owner) or in-page demo data ---------- */
 const SB_URL="https://rbcqyuppazndydotpsfv.supabase.co";
 const SB_KEY="sb_publishable_lrM80CHkVoXX9sAkOdO0Bg_zy7FterQ";
-const sb=window.supabase.createClient(SB_URL,SB_KEY);
 const HOME=location.origin+location.pathname;
+const authUrl=new URL(location.href);
+const authHash=new URLSearchParams(authUrl.hash.slice(1));
+const authParam=key=>authHash.get(key)??authUrl.searchParams.get(key);
+const authCallback=["access_token","refresh_token","code","error","error_code","error_description"].some(key=>authParam(key)!==null);
+const redirectError=authParam("error_code")||authParam("error")||authParam("error_description");
+// An error redirect cannot establish a session. Keep any existing stored session.
+const sb=window.supabase?.createClient(SB_URL,SB_KEY,{auth:{
+  flowType:"implicit",persistSession:true,autoRefreshToken:true,detectSessionInUrl:!redirectError
+}});
 const COLS=["apps","reviews","offers","preps","profile"];let USER=null,DEMO=false;
 const setSync=t=>{$("#sync").textContent=t};
 function setHeader(){$("#logoutBtn").hidden=!(USER||DEMO);$("#meBtn").hidden=!(USER||DEMO);$("#logoutBtn").textContent=DEMO?"退出示例":"退出登录"}
@@ -401,8 +409,11 @@ async function remove(c,id){
 }
 const newId=p=>p+"_"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 async function loadAll(){
+  const user=USER;
+  if(!user)return;
   setSync("同步中…");
   const{data,error}=await sb.from("items").select("id,kind,data");
+  if(USER!==user)return;
   if(error){setSync("读取失败："+error.message);return}
   const ren=v=>v==="已投递"?"待投递":v;
   COLS.forEach(c=>S[c]=data.filter(r=>r.kind===c).map(r=>({...r.data,id:r.id})));
@@ -432,31 +443,115 @@ function demoData(){return{
     {id:"o1",company:"海湾出行（虚构）",role:"Senior PM, AI Platform",city:"新加坡",currency:"SGD",monthly:"10500",months:"13",fundPct:"17",extraCash:"8000",intensity:4,growth:4,fit:4,perks:"18 天年假，医疗保险，股票"},
     {id:"o2",company:"示例互联网（虚构）",role:"AI 产品专家",city:"上海",currency:"CNY",monthly:"55000",months:"16",fundPct:"12",extraCash:"0",intensity:5,growth:3,fit:3,perks:"餐补，弹性工作"}]}}
 window.enterDemo=()=>{DEMO=true;USER=null;Object.assign(S,demoData());setHeader();setSync("示例模式 · 虚构数据，改动不保存");render()};
-function showLogin(msg){
-  $("#main").innerHTML=`<section class="rv login">
+function showLogin(msg="输入邮箱和密码登录，也可以使用邮件登录链接。",canRetry=false){
+  $("#main").innerHTML=`<form class="rv login" id="loginForm">
   <h2 style="margin:0;font-size:21px">登录求职工作台</h2>
-  <label class="f">邮箱<input id="lg_email" type="email" autocomplete="email"></label>
-  <button class="btn pri" onclick="sendLink()">发送登录链接</button>
-  <div class="sub" id="lg_msg">${esc(msg||"输入邮箱后会收到一封邮件，点里面的链接即可登录，不需要密码。")}</div>
+  <label class="f">邮箱<input id="lg_email" type="email" autocomplete="username" required></label>
+  <label class="f">密码<input id="lg_password" type="password" autocomplete="current-password" required></label>
+  <button class="btn pri" type="submit" ${sb?"":"disabled"}>密码登录</button>
+  <button class="btn" type="button" id="lg_link" ${sb?"":"disabled"}>发送登录链接</button>
+  <button class="btn" type="button" id="lg_retry" ${canRetry?"":"hidden"}>重试恢复会话</button>
+  <div class="sub" id="lg_msg" role="status">${esc(msg)}</div>
   <hr style="border:0;border-top:1px solid var(--line);width:100%">
-  <div class="row"><button class="btn" onclick="enterDemo()">查看示例</button><span class="sub">用虚构数据体验全部功能，不需要登录，改动不会保存。</span></div>
-  </section>`;
+  <div class="row"><button class="btn" type="button" onclick="enterDemo()">查看示例</button><span class="sub">用虚构数据体验全部功能，不需要登录，改动不会保存。</span></div>
+  </form>`;
+  const form=$("#loginForm");
+  form.addEventListener("submit",event=>{event.preventDefault();runLogin(form,"password")});
+  $("#lg_link").addEventListener("click",()=>runLogin(form,"link"));
+  $("#lg_retry").addEventListener("click",()=>runLogin(form,"retry"));
   setSync("未登录");
 }
-const lgMsg=t=>{const el=$("#lg_msg");if(el)el.textContent=t};
-window.sendLink=async()=>{const email=$("#lg_email").value.trim();if(!email){lgMsg("请填写邮箱");return}
-  lgMsg("发送中…");
-  const{error}=await sb.auth.signInWithOtp({email,options:{shouldCreateUser:false,emailRedirectTo:HOME}});
-  lgMsg(error?(/rate/i.test(error.message)?"发送太频繁，请过几分钟再试":/signups not allowed|not found/i.test(error.message)?"这个邮箱没有开通":error.message):"登录链接已发送，请查收邮件（可能在垃圾邮件里）。");
+const networkAuthError=error=>error?.name==="AuthRetryableFetchError"||/failed to fetch|load failed|network|timeout/i.test(error?.message||"")||error?.status>=500;
+function loginError(error,mode){
+  if(networkAuthError(error))return "暂时无法连接登录服务，请检查网络后重试。";
+  const code=error?.code||"",message=error?.message||"";
+  if(error?.status===429||code.startsWith("over_")||/rate limit|can only request/i.test(message))return "操作太频繁，请稍后再试。";
+  if(code==="email_not_confirmed")return "邮箱尚未验证，请先完成邮箱验证。";
+  if(mode==="password")return "登录失败。请确认邮箱和密码正确，或使用邮件登录链接。";
+  return "无法发送登录链接。请确认使用已开通的邮箱，再试一次。";
+}
+async function runLogin(form,mode){
+  if(!sb||!form.isConnected||form.getAttribute("aria-busy")==="true")return;
+  const email=$("#lg_email"),password=$("#lg_password");
+  if(mode!=="retry"&&!email.reportValidity())return;
+  if(mode==="password"&&!password.reportValidity())return;
+  const buttons=form.querySelectorAll("button"),msg=$("#lg_msg");
+  form.setAttribute("aria-busy","true");
+  buttons.forEach(button=>button.disabled=true);
+  msg.textContent=mode==="link"?"正在发送登录链接…":mode==="retry"?"正在恢复会话…":"正在登录…";
+  try{
+    if(mode==="link"){
+      const{error}=await sb.auth.signInWithOtp({email:email.value.trim(),options:{shouldCreateUser:false,emailRedirectTo:HOME}});
+      msg.textContent=error?loginError(error,mode):"登录链接已发送，请查收邮件或垃圾邮件。";
+    }else{
+      const{data,error}=mode==="password"
+        ?await sb.auth.signInWithPassword({email:email.value.trim(),password:password.value})
+        :await sb.auth.getSession();
+      if(data?.session){
+        if(form.isConnected)applySession(data.session);
+      }else{
+        msg.textContent=mode==="password"?loginError(error,mode):sessionError(error);
+      }
+    }
+  }catch(error){
+    msg.textContent=mode==="retry"?sessionError(error):loginError(error,mode);
+  }finally{
+    form.removeAttribute("aria-busy");
+    buttons.forEach(button=>button.disabled=false);
+  }
+}
+function applySession(session){
+  const user=session?.user||null;
+  if(user?.id===USER?.id)return;
+  USER=user;DEMO=false;
+  COLS.forEach(c=>S[c]=[]);
+  closeModal();$("#quoteBtn").hidden=true;
+  setHeader();
+  if(!user){showLogin("会话已结束，请重新登录。");return}
+  setSync("同步中…");render();
+  // Supabase can hold its auth lock while notifying subscribers.
+  setTimeout(()=>{if(USER===user)loadAll()},0);
+}
+window.logout=async()=>{
+  if(DEMO){DEMO=false;COLS.forEach(c=>S[c]=[]);closeModal();$("#quoteBtn").hidden=true;setHeader();showLogin();return}
+  try{
+    const{error}=await sb.auth.signOut();
+    if(error)throw error;
+  }catch(error){toast("退出失败，请检查网络后重试。")}
 };
-window.logout=async()=>{if(DEMO){DEMO=false;COLS.forEach(c=>S[c]=[]);setHeader();showLogin();return}await sb.auth.signOut()};
-let RESETTING=false;
-sb.auth.onAuthStateChange((ev,session)=>{
-  const u=session?.user||null;
-  if(u&&(!USER||USER.id!==u.id)){USER=u;DEMO=false;setHeader();if(!RESETTING){render();loadAll()}}
-  else if(!u&&!DEMO){USER=null;COLS.forEach(c=>S[c]=[]);setHeader();showLogin()}
-});
-window.addEventListener("focus",()=>{if(USER&&!RESETTING&&!document.querySelector(".mask"))loadAll()});
+const sessionError=error=>networkAuthError(error)?"恢复会话时无法连接登录服务，请检查网络后重试。":
+  error?"无法恢复上次的会话，请重试或重新登录。":"未找到可恢复的会话，请重新登录。";
+function clearAuthUrl(){
+  if(!authCallback)return;
+  const url=new URL(location.href);
+  const hash=new URLSearchParams(url.hash.slice(1));
+  for(const key of ["access_token","refresh_token","provider_token","provider_refresh_token","expires_at","expires_in","token_type","type","code","error","error_code","error_description","error_uri"]){
+    url.searchParams.delete(key);
+    if(hash.has(key)){hash.delete(key);url.hash=hash.toString()}
+  }
+  try{history.replaceState(history.state,"",url)}catch(_){}
+}
+async function startAuth(){
+  if(!sb){showLogin("登录服务未加载，请刷新页面后重试。");return}
+  $("#main").innerHTML='<div class="rv login sub" role="status">正在恢复登录会话…</div>';
+  let error,session;
+  try{
+    // Read the initialization result to surface redirect errors omitted by auth events.
+    const{error:initError}=await sb.auth.initialize();
+    clearAuthUrl();
+    const result=await sb.auth.getSession();
+    session=result.data?.session;
+    error=result.error||initError;
+  }catch(cause){error=cause;clearAuthUrl()}
+  if(session)applySession(session);
+  else if(authCallback)showLogin(networkAuthError(error)
+    ?"无法验证登录链接，请检查网络后重新发送链接，或使用密码登录。"
+    :"登录链接无效、已过期或已使用。请重新发送链接，或使用密码登录。");
+  else if(error)showLogin(sessionError(error),true);
+  else showLogin();
+  sb.auth.onAuthStateChange((_event,session)=>applySession(session));
+}
+window.addEventListener("focus",()=>{if(USER&&!document.querySelector(".mask"))loadAll()});
 
 /* ---------- AI: prep material, review from transcript, refine ---------- */
 const me=()=>S.profile[0]||{};
@@ -956,10 +1051,10 @@ window.saveProfile=async()=>{pfSync();const main=PF.docs[0];let n=0;
   closeModal()};
 
 /* ---------- tabs ---------- */
-$("#tabs").addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;S.tab=b.dataset.t;try{history.replaceState(null,"","#"+S.tab)}catch(_){}render()});
+$("#tabs").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||(!USER&&!DEMO))return;S.tab=b.dataset.t;try{history.replaceState(null,"","#"+S.tab)}catch(_){}render()});
 
 function render(){
-  if(!USER&&!DEMO||RESETTING)return;
+  if(!USER&&!DEMO)return;
   document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===S.tab));
   $("#main").innerHTML=S.tab==="apps"?renderApps():S.tab==="reviews"?renderReviews():renderOffers();
 }
@@ -1257,6 +1352,7 @@ window.editOffer=id=>{const o=id?structuredClone(S.offers.find(x=>x.id===id)):{i
   <div class="row">${id?`<button class="btn del" onclick="confirmDel('offers','${o.id}',this)">删除</button>`:""}<span class="spacer"></span><button class="btn" onclick="closeModal()">取消</button><button class="btn pri" onclick="commitOffer()">保存</button></div>`)};
 window.commitOffer=()=>{const o=draft;["company","role","city","currency","monthly","months","fundPct","extraCash","intensity","growth","fit","perks"].forEach(k=>o[k]=$("#o_"+k).value.trim());
   ["intensity","growth","fit"].forEach(k=>o[k]=Math.min(5,Math.max(1,+o[k]||3)));if(!o.company){toast("请填写公司");return}delete o.example;save("offers",o);closeModal()};
+startAuth();
 </script>
 
 </body>
